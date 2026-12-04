@@ -17,7 +17,11 @@
 
 package org.apache.seatunnel.engine.server.resourcemanager;
 
+import org.apache.seatunnel.shade.com.google.common.annotations.VisibleForTesting;
+
+import org.apache.seatunnel.engine.common.Constant;
 import org.apache.seatunnel.engine.common.config.EngineConfig;
+import org.apache.seatunnel.engine.common.job.JobStatus;
 import org.apache.seatunnel.engine.common.runtime.ExecutionMode;
 import org.apache.seatunnel.engine.common.utils.concurrent.CompletableFuture;
 import org.apache.seatunnel.engine.server.resourcemanager.allocation.strategy.RandomStrategy;
@@ -36,6 +40,7 @@ import org.apache.seatunnel.engine.server.utils.NodeEngineUtil;
 import com.hazelcast.cluster.Address;
 import com.hazelcast.cluster.Member;
 import com.hazelcast.internal.services.MembershipServiceEvent;
+import com.hazelcast.map.IMap;
 import com.hazelcast.spi.impl.NodeEngine;
 import com.hazelcast.spi.impl.operationservice.Operation;
 import lombok.Getter;
@@ -44,9 +49,11 @@ import lombok.extern.slf4j.Slf4j;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -324,13 +331,55 @@ public abstract class AbstractResourceManager implements ResourceManager {
     public void heartbeat(WorkerProfile workerProfile) {
         if (!registerWorker.containsKey(workerProfile.getAddress())) {
             log.info("received new worker register: " + workerProfile.getAddress());
-            sendToMember(new ResetResourceOperation(), workerProfile.getAddress()).join();
+            // A worker this master has not seen (typically after a master failover) gets one
+            // reset. It carries the live-job view so the worker reclaims only assignments whose
+            // owner job is gone, instead of wiping slots that running jobs still use.
+            sendToMember(
+                            new ResetResourceOperation(collectLiveJobIds()),
+                            workerProfile.getAddress())
+                    .join();
         } else {
             log.debug("received worker heartbeat from: " + workerProfile.getAddress());
         }
         registerWorker.put(workerProfile.getAddress(), workerProfile);
 
         this.updateWorkerLoad(workerProfile);
+    }
+
+    /**
+     * Collects the ids of jobs that are not in a terminal state.
+     *
+     * <p>The job-level keys of {@code runningJobStateIMap} persist across a master failover, so
+     * this view is available as soon as the new master starts handling worker heartbeats, before
+     * any {@code JobMaster} is restored. If the view cannot be read, {@code null} is returned and
+     * the worker keeps every assignment: a missed reclamation is recoverable on a later reset,
+     * while an incorrect reclamation kills a running job.
+     *
+     * @return live job ids, or {@code null} when the view is unavailable
+     */
+    @VisibleForTesting
+    Set<Long> collectLiveJobIds() {
+        try {
+            IMap<Object, Object> runningJobStateIMap =
+                    nodeEngine.getHazelcastInstance().getMap(Constant.IMAP_RUNNING_JOB_STATE);
+            Set<Long> liveJobIds = new HashSet<>();
+            for (Map.Entry<Object, Object> entry : runningJobStateIMap.entrySet()) {
+                Object key = entry.getKey();
+                if (!(key instanceof Long)) {
+                    continue;
+                }
+                Object state = entry.getValue();
+                if (state instanceof JobStatus && !((JobStatus) state).isEndState()) {
+                    liveJobIds.add((Long) key);
+                }
+            }
+            return liveJobIds;
+        } catch (Exception e) {
+            log.warn(
+                    "failed to collect live job ids for worker reset, keeping all assignments: {}",
+                    e.getMessage());
+            return null;
+        }
     }
 
     /** Update worker load info. */

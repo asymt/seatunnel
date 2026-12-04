@@ -17,14 +17,17 @@
 
 package org.apache.seatunnel.engine.server.resourcemanager;
 
+import org.apache.seatunnel.engine.common.Constant;
 import org.apache.seatunnel.engine.common.config.EngineConfig;
 import org.apache.seatunnel.engine.common.config.SeatunnelApplicationConfig;
 import org.apache.seatunnel.engine.common.config.server.AllocateStrategy;
 import org.apache.seatunnel.engine.common.config.server.ApplicationOptions;
 import org.apache.seatunnel.engine.common.config.spec.ApplicationSpecification;
+import org.apache.seatunnel.engine.common.job.JobStatus;
 import org.apache.seatunnel.engine.common.runtime.DeployType;
 import org.apache.seatunnel.engine.common.utils.concurrent.CompletableFuture;
 import org.apache.seatunnel.engine.server.AbstractSeaTunnelServerTest;
+import org.apache.seatunnel.engine.server.dag.physical.PipelineLocation;
 import org.apache.seatunnel.engine.server.resourcemanager.allocation.strategy.RandomStrategy;
 import org.apache.seatunnel.engine.server.resourcemanager.resource.CPU;
 import org.apache.seatunnel.engine.server.resourcemanager.resource.Memory;
@@ -41,6 +44,7 @@ import org.mockito.ArgumentCaptor;
 
 import com.hazelcast.cluster.Address;
 import com.hazelcast.internal.services.MembershipServiceEvent;
+import com.hazelcast.map.IMap;
 import com.hazelcast.spi.impl.NodeEngine;
 
 import java.io.IOException;
@@ -590,5 +594,38 @@ public class ResourceManagerTest extends AbstractSeaTunnelServerTest<ResourceMan
                                 new RandomStrategy())
                         .preCheckWorkerResource(new ResourceProfile());
         Assertions.assertEquals(result.isPresent(), dynamicSlot);
+    }
+
+    /**
+     * The live-job view attached to a reset boundary must contain the jobs a restored master can
+     * still bring back, and only those: a cancel in flight still owns its slots, while a finished
+     * job's assignments are reclaimable.
+     */
+    @Test
+    void testCollectLiveJobIdsUsesOnlyNonTerminalJobLevelKeys() {
+        AbstractResourceManager manager = (AbstractResourceManager) resourceManager;
+        IMap<Object, Object> runningJobState = instance.getMap(Constant.IMAP_RUNNING_JOB_STATE);
+        long runningJobId = 8_000_001L;
+        long cancellingJobId = 8_000_002L;
+        long finishedJobId = 8_000_003L;
+        try {
+            runningJobState.put(runningJobId, JobStatus.RUNNING);
+            runningJobState.put(cancellingJobId, JobStatus.CANCELING);
+            runningJobState.put(finishedJobId, JobStatus.FINISHED);
+            // Pipeline-level keys share this map and must not leak into the job id set.
+            runningJobState.put(new PipelineLocation(finishedJobId, 1), JobStatus.RUNNING);
+
+            Set<Long> liveJobIds = manager.collectLiveJobIds();
+
+            Assertions.assertTrue(liveJobIds.contains(runningJobId));
+            Assertions.assertTrue(liveJobIds.contains(cancellingJobId));
+            Assertions.assertFalse(liveJobIds.contains(finishedJobId));
+            Assertions.assertFalse(liveJobIds.contains(8_000_004L));
+        } finally {
+            runningJobState.remove(runningJobId);
+            runningJobState.remove(cancellingJobId);
+            runningJobState.remove(finishedJobId);
+            runningJobState.remove(new PipelineLocation(finishedJobId, 1));
+        }
     }
 }

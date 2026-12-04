@@ -21,10 +21,30 @@ import org.apache.seatunnel.engine.server.resourcemanager.resource.ResourceProfi
 import org.apache.seatunnel.engine.server.resourcemanager.resource.SlotProfile;
 import org.apache.seatunnel.engine.server.resourcemanager.worker.WorkerProfile;
 
+import java.util.Set;
+
 public interface SlotService {
 
     void init();
 
+    /**
+     * Reconciles the worker's slot table with the master's live-job view at a reset boundary.
+     *
+     * <p>Assignments owned by a live job, or still backing a running local task, are kept; the rest
+     * are reclaimed. The service itself is never torn down, so slot and sequence identities stay
+     * stable for the restored master.
+     *
+     * @param liveJobIds ids of jobs the master still tracks as non-terminal, or {@code null} when
+     *     the master provided no view (keep every assignment)
+     */
+    void reset(Set<Long> liveJobIds);
+
+    /**
+     * Resets without a live-job view.
+     *
+     * <p>Kept as the compatibility entry point for masters that do not send a view; it is
+     * equivalent to {@code reset(null)} and therefore keeps every assignment.
+     */
     void reset();
 
     SlotAndWorkerProfile requestSlot(long jobID, ResourceProfile resourceProfile);
